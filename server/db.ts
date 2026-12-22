@@ -393,6 +393,13 @@ ensureColumn('threads', 'memory_scanned', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('messages', 'bcc_json', "TEXT NOT NULL DEFAULT '[]'");
 ensureColumn('messages', 'list_unsubscribe', 'TEXT');
 ensureColumn('messages', 'calendar_invite_json', 'TEXT');
+// Older clients treat every external_uid as an INBOX UID when writing flags.
+ensureColumn('messages', 'imap_mailbox', 'TEXT');
+ensureColumn('messages', 'imap_mailbox_uid', 'INTEGER');
+ensureColumn('messages', 'imap_uid_validity', 'TEXT');
+db.exec(`CREATE INDEX IF NOT EXISTS idx_messages_imap_location ON messages (
+  account_id, imap_mailbox, imap_uid_validity, COALESCE(imap_mailbox_uid, external_uid)
+) WHERE COALESCE(imap_mailbox_uid, external_uid) IS NOT NULL`);
 
 ensureColumn('profile', 'summary_language', "TEXT NOT NULL DEFAULT 'auto'");
 ensureColumn('profile', 'undo_send_seconds', 'INTEGER NOT NULL DEFAULT 8');

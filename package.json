@@ -11,6 +11,7 @@
     "start": "NODE_ENV=production tsx server/index.ts",
     "typecheck": "tsc --noEmit",
     "test:e2e": "tsx scripts/e2e-whitecollar-test.ts",
+    "test:imap-folders": "tsx --test scripts/imap-folders.test.ts",
     "test:outlook-folders": "tsx --test scripts/outlook-folders.test.ts scripts/outlook-actions.test.ts",
     "demo:1": "tsx scripts/demo1-setup.ts",
     "demo:1:video": "tsx scripts/record-demo1-video.ts",

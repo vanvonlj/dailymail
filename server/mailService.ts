@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { ImapFlow } from 'imapflow';
+import { ImapFlow, type ListResponse } from 'imapflow';
 import { simpleParser } from 'mailparser';
 import nodemailer from 'nodemailer';
 import { config } from './config.ts';
@@ -1461,40 +1461,39 @@ function normalizeMessageIdHeader(raw?: string | null): string {
   return (raw || '').trim().replace(/^<+|>+$/g, '').trim().toLowerCase();
 }
 
-async function findImapSentMailboxPath(imap: ImapFlow): Promise<string | null> {
-  try {
-    const mailboxes = await imap.list();
-    // 1. Prefer RFC 6154 SPECIAL-USE \Sent flag (Gmail, Outlook, Fastmail, Feishu, Apple, QQ, 163, etc.)
-    const bySpecialUse = mailboxes.find(
-      (m) =>
-        m.specialUse === '\\Sent' ||
-        (m.flags && (m.flags.has('\\Sent') || m.flags.has('\\sent')))
-    );
-    if (bySpecialUse?.path) return bySpecialUse.path;
+function findImapSentMailboxPath(mailboxes: ListResponse[]): string | null {
+  const bySpecialUse = mailboxes.find(
+    (m) => m.specialUse === '\\Sent' || m.flags.has('\\Sent') || m.flags.has('\\sent')
+  );
+  if (bySpecialUse?.path) return bySpecialUse.path;
 
-    // 2. Fallback to common Sent folder paths/names
-    const exactCandidates = [
-      '[Gmail]/Sent Mail',
-      '[Google Mail]/Sent Mail',
-      'Sent',
-      'Sent Items',
-      'Sent Messages',
-      'INBOX.Sent',
-      '已发送',
-    ];
-    for (const candidate of exactCandidates) {
-      const hit = mailboxes.find((m) => m.path.toLowerCase() === candidate.toLowerCase());
-      if (hit?.path) return hit.path;
-    }
-    const leafHit = mailboxes.find((m) => {
-      const leaf = (m.name || '').trim().toLowerCase();
-      return leaf === 'sent' || leaf === 'sent mail' || leaf === 'sent items' || leaf === 'sent messages' || leaf === '已发送';
-    });
-    return leafHit?.path || null;
-  } catch (err) {
-    console.warn('[IMAP sync] Unable to list mailboxes for Sent folder:', err instanceof Error ? err.message : err);
-    return null;
+  const exactCandidates = [
+    '[Gmail]/Sent Mail',
+    '[Google Mail]/Sent Mail',
+    'Sent',
+    'Sent Items',
+    'Sent Messages',
+    'INBOX.Sent',
+    '已发送',
+  ];
+  for (const candidate of exactCandidates) {
+    const hit = mailboxes.find((m) => m.path.toLowerCase() === candidate.toLowerCase());
+    if (hit?.path) return hit.path;
   }
+  const leafHit = mailboxes.find((m) => {
+    const leaf = (m.name || '').trim().toLowerCase();
+    return leaf === 'sent' || leaf === 'sent mail' || leaf === 'sent items' || leaf === 'sent messages' || leaf === '已发送';
+  });
+  return leafHit?.path || null;
+}
+
+const excludedImapMailboxFlags = new Set([
+  '\\noselect', '\\nonexistent', '\\all', '\\archive', '\\drafts', '\\flagged',
+  '\\important', '\\inbox', '\\junk', '\\sent', '\\trash',
+]);
+
+function getImapUidValidity(imap: ImapFlow): string | null {
+  return imap.mailbox ? imap.mailbox.uidValidity?.toString() ?? null : null;
 }
 
 async function syncImapMessages(
@@ -1546,7 +1545,9 @@ async function syncImapMessages(
 
   const persistParsedImapMessage = async (params: {
     uid: number;
-    folder?: 'inbox' | 'sent';
+    folder: 'inbox' | 'sent';
+    mailbox: string | null;
+    uidValidity: string | null;
     flags?: Set<string>;
     source?: Buffer;
     fallbackEnvelope?: {
@@ -1571,8 +1572,9 @@ async function syncImapMessages(
       if (alreadyExists) return;
     } else {
       const alreadyExists = db
-        .prepare('SELECT id FROM messages WHERE account_id = ? AND external_uid = ? LIMIT 1')
-        .get(account.id, params.uid);
+        .prepare(`SELECT id FROM messages WHERE account_id = ? AND COALESCE(imap_mailbox_uid, external_uid) = ?
+          AND imap_mailbox IS ? AND imap_uid_validity IS ? LIMIT 1`)
+        .get(account.id, params.uid, params.mailbox, params.uidValidity);
       if (alreadyExists) return;
     }
 
@@ -1829,15 +1831,18 @@ async function syncImapMessages(
 
     db.prepare(`
       INSERT INTO messages (
-        id, thread_id, account_id, external_uid, message_id_header, in_reply_to,
+        id, thread_id, account_id, external_uid, imap_mailbox, imap_mailbox_uid, imap_uid_validity, message_id_header, in_reply_to,
         from_name, from_email, to_json, cc_json, subject, body_text, body_html,
         list_unsubscribe, calendar_invite_json, sent_at, is_from_me, attachments_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       msgId,
       threadId,
       account.id,
-      isSentFolder ? null : params.uid,
+      isSentFolder || params.mailbox ? null : params.uid,
+      params.mailbox,
+      params.mailbox ? params.uid : null,
+      params.uidValidity,
       messageIdHeader,
       inReplyTo,
       fromName,
@@ -1910,6 +1915,7 @@ async function syncImapMessages(
 
     const imap = createImapClient(account.imap_host!, account.imap_port, Boolean(account.imap_secure), auth);
     client = imap;
+    connRef.current = { imap, lock: null, mailboxPath: null };
     await imap.connect();
     resetInactivity();
     const lock = await imap.getMailboxLock(mailboxPath);
@@ -1920,6 +1926,17 @@ async function syncImapMessages(
 
   const syncFolderPass = async (mailboxPath: string, folder: 'inbox' | 'sent', folderLimit: number, sinceDate: Date) => {
     const imap = await ensureMailboxOpen(mailboxPath);
+    const mailbox = folder === 'inbox' && mailboxPath !== 'INBOX' ? mailboxPath : null;
+    const uidValidity = mailbox ? getImapUidValidity(imap) : null;
+    if (mailbox && !uidValidity) throw new Error('IMAP server did not report UIDVALIDITY.');
+
+    const reopenFolder = async () => {
+      const activeImap = await ensureMailboxOpen(mailboxPath);
+      if (mailbox && getImapUidValidity(activeImap) !== uidValidity) {
+        throw new Error('IMAP mailbox UIDVALIDITY changed during sync.');
+      }
+      return activeImap;
+    };
     let targetUids: number[] = [];
     try {
       const searchResult = await imap.search({ since: sinceDate }, { uid: true });
@@ -1956,9 +1973,11 @@ async function syncImapMessages(
       }
     } else {
       const rows = db
-        .prepare('SELECT external_uid FROM messages WHERE account_id = ? AND external_uid IS NOT NULL')
-        .all(account.id) as unknown as Array<{ external_uid: number }>;
-      for (const r of rows) existingUids.add(r.external_uid);
+        .prepare(`SELECT COALESCE(imap_mailbox_uid, external_uid) AS uid FROM messages
+          WHERE account_id = ? AND imap_mailbox IS ? AND imap_uid_validity IS ?
+            AND COALESCE(imap_mailbox_uid, external_uid) IS NOT NULL`)
+        .all(account.id, mailbox, uidValidity) as unknown as Array<{ uid: number }>;
+      for (const row of rows) existingUids.add(row.uid);
     }
 
     // Sort newest-first so the user immediately receives their latest emails
@@ -2035,6 +2054,8 @@ async function syncImapMessages(
         await persistParsedImapMessage({
           uid: item.uid,
           folder,
+          mailbox,
+          uidValidity,
           flags: fetched.flags || item.flags,
           fallbackEnvelope: fetched.envelope,
           fallbackText: textContent,
@@ -2080,7 +2101,7 @@ async function syncImapMessages(
         batch.length === 1 && (Boolean(batch[0].forceBodyOnly) || batch[0].size > HUGE_MESSAGE_BYTES);
 
       try {
-        const activeImap = await ensureMailboxOpen(mailboxPath);
+        const activeImap = await reopenFolder();
         resetInactivity();
 
         if (isSingleBodyOnly) {
@@ -2107,6 +2128,8 @@ async function syncImapMessages(
           await persistParsedImapMessage({
             uid: item.uid,
             folder,
+            mailbox,
+            uidValidity,
             flags: item.flags,
             source: item.source,
           });
@@ -2168,11 +2191,13 @@ async function syncImapMessages(
     } else {
       const rows = db
         .prepare(
-          'SELECT id, thread_id, external_uid FROM messages WHERE account_id = ? AND external_uid IS NOT NULL AND LENGTH(body_html) = 400000 LIMIT 6'
+          `SELECT id, thread_id, COALESCE(imap_mailbox_uid, external_uid) AS uid FROM messages
+            WHERE account_id = ? AND imap_mailbox IS ? AND imap_uid_validity IS ?
+              AND COALESCE(imap_mailbox_uid, external_uid) IS NOT NULL AND LENGTH(body_html) = 400000 LIMIT 6`
         )
-        .all(account.id) as unknown as Array<{ id: string; thread_id: string; external_uid: number }>;
+        .all(account.id, mailbox, uidValidity) as unknown as Array<{ id: string; thread_id: string; uid: number }>;
       for (const r of rows) {
-        truncatedCandidates.push({ id: r.id, threadId: r.thread_id, uid: r.external_uid });
+        truncatedCandidates.push({ id: r.id, threadId: r.thread_id, uid: r.uid });
       }
     }
 
@@ -2180,7 +2205,7 @@ async function syncImapMessages(
       if (Date.now() - startedAt > MAX_TOTAL_MS - 15_000) break;
       if (!db.prepare('SELECT 1 FROM accounts WHERE id = ?').get(account.id)) break;
       try {
-        const activeImap = await ensureMailboxOpen(mailboxPath);
+        const activeImap = await reopenFolder();
         resetInactivity();
         const fetched = await activeImap.fetchOne(
           String(cand.uid),
@@ -2253,25 +2278,41 @@ async function syncImapMessages(
     const limit = Math.max(10, Math.min(account.sync_limit || 50, 200));
     const sinceDate = new Date(Date.now() - (account.sync_days || 30) * 24 * 3600 * 1000);
 
-    // 1. Primary pass: sync INBOX
     await syncFolderPass('INBOX', 'inbox', limit, sinceDate);
 
-    // 2. Secondary pass: sync Sent folder so past outbound emails appear in Sent and replies from other clients clear Awaiting reply
-    if (
-      Date.now() - startedAt < MAX_TOTAL_MS - 15_000 &&
-      db.prepare('SELECT 1 FROM accounts WHERE id = ?').get(account.id)
-    ) {
+    const canSyncAnotherFolder = () => Date.now() - startedAt < MAX_TOTAL_MS - 15_000 &&
+      Boolean(db.prepare('SELECT 1 FROM accounts WHERE id = ?').get(account.id));
+
+    let mailboxes: ListResponse[] = [];
+    if (canSyncAnotherFolder()) {
       try {
         const activeImap = await ensureMailboxOpen('INBOX');
-        const sentPath = await findImapSentMailboxPath(activeImap);
+        mailboxes = await activeImap.list();
         resetInactivity();
-        if (sentPath && sentPath.toUpperCase() !== 'INBOX') {
-          await syncFolderPass(sentPath, 'sent', Math.min(limit, 50), sinceDate);
-        }
-      } catch (sentErr) {
+      } catch (err) {
+        console.warn('[IMAP sync] Unable to list mailboxes:', err instanceof Error ? err.message : err);
+      }
+    }
+
+    const sentPath = findImapSentMailboxPath(mailboxes);
+    const additionalFolders: Array<{ path: string; kind: 'inbox' | 'sent' }> = [];
+    if (account.provider === 'custom') {
+      for (const mailbox of mailboxes) {
+        if (mailbox.path.toUpperCase() === 'INBOX' || mailbox.path === sentPath) continue;
+        if (mailbox.specialUse || [...mailbox.flags].some((flag) => excludedImapMailboxFlags.has(flag.toLowerCase()))) continue;
+        additionalFolders.push({ path: mailbox.path, kind: 'inbox' });
+      }
+    }
+    if (sentPath && sentPath.toUpperCase() !== 'INBOX') additionalFolders.push({ path: sentPath, kind: 'sent' });
+
+    for (const folder of additionalFolders) {
+      if (!canSyncAnotherFolder()) break;
+      try {
+        await syncFolderPass(folder.path, folder.kind, folder.kind === 'sent' ? Math.min(limit, 50) : limit, sinceDate);
+      } catch (err) {
         console.warn(
-          `[IMAP sync] Sent folder sync skipped (${account.imap_host}):`,
-          sentErr instanceof Error ? sentErr.message : sentErr
+          `[IMAP sync] Folder sync skipped (${account.imap_host} ${folder.path}):`,
+          err instanceof Error ? err.message : err
         );
       }
     }
@@ -2853,23 +2894,45 @@ export async function syncThreadFlagToServerIfEnabled(
 
     if (!account.imap_host) return;
     const msgs = db
-      .prepare('SELECT external_uid FROM messages WHERE thread_id = ? AND external_uid IS NOT NULL')
-      .all(threadId) as unknown as Array<Pick<MessageRow, 'external_uid'>>;
-    const uids = msgs.map((m) => m.external_uid).filter((u): u is number => typeof u === 'number');
-    if (uids.length === 0) return;
+      .prepare(`SELECT COALESCE(imap_mailbox_uid, external_uid) AS uid, imap_mailbox, imap_uid_validity FROM messages
+        WHERE account_id = ? AND thread_id = ? AND COALESCE(imap_mailbox_uid, external_uid) IS NOT NULL`)
+      .all(accountId, threadId) as unknown as Array<{
+        uid: number;
+        imap_mailbox: string | null;
+        imap_uid_validity: string | null;
+      }>;
+    const messagesByMailbox = new Map<string, typeof msgs>();
+    for (const message of msgs) {
+      const mailbox = message.imap_mailbox ?? 'INBOX';
+      const messages = messagesByMailbox.get(mailbox);
+      if (messages) messages.push(message);
+      else messagesByMailbox.set(mailbox, [message]);
+    }
+    if (!messagesByMailbox.size) return;
 
     const client = createImapClient(account.imap_host, account.imap_port, Boolean(account.imap_secure), auth);
     await client.connect();
     try {
-      const lock = await client.getMailboxLock('INBOX');
-      try {
-        if (action.read === true) await client.messageFlagsAdd(uids, ['\\Seen'], { uid: true });
-        if (action.read === false) await client.messageFlagsRemove(uids, ['\\Seen'], { uid: true });
-        if (action.starred === true) await client.messageFlagsAdd(uids, ['\\Flagged'], { uid: true });
-        if (action.starred === false) await client.messageFlagsRemove(uids, ['\\Flagged'], { uid: true });
-        if (action.trashed === true) await client.messageFlagsAdd(uids, ['\\Deleted'], { uid: true });
-      } finally {
-        lock.release();
+      for (const [mailbox, messages] of messagesByMailbox) {
+        try {
+          const lock = await client.getMailboxLock(mailbox);
+          try {
+            const uidValidity = getImapUidValidity(client);
+            const uids = messages
+              .filter((m) => m.imap_mailbox === null || (uidValidity !== null && m.imap_uid_validity === uidValidity))
+              .map((m) => m.uid);
+            if (!uids.length) continue;
+            if (action.read === true) await client.messageFlagsAdd(uids, ['\\Seen'], { uid: true });
+            if (action.read === false) await client.messageFlagsRemove(uids, ['\\Seen'], { uid: true });
+            if (action.starred === true) await client.messageFlagsAdd(uids, ['\\Flagged'], { uid: true });
+            if (action.starred === false) await client.messageFlagsRemove(uids, ['\\Flagged'], { uid: true });
+            if (action.trashed === true) await client.messageFlagsAdd(uids, ['\\Deleted'], { uid: true });
+          } finally {
+            lock.release();
+          }
+        } catch (err) {
+          console.warn(`[Two-way IMAP sync warning] ${mailbox}:`, err instanceof Error ? err.message : err);
+        }
       }
     } finally {
       await client.logout().catch(() => {});
